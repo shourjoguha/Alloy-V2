@@ -69,7 +69,7 @@ export function usePrograms(activeOnly = false) {
     staleTime: 5 * 60 * 1000, // 5 minutes - data remains fresh for this duration
     gcTime: 10 * 60 * 1000, // 10 minutes - cache data after it's no longer in use
     refetchOnWindowFocus: false, // Prevent refetching when window regains focus
-    refetchOnMount: false, // Prevent refetching when component remounts
+    refetchOnMount: 'always', // Always refetch to ensure active program is current
     refetchOnReconnect: true, // Still refetch on network reconnect
     retry: 1, // Only retry failed requests once
   });
@@ -84,7 +84,7 @@ export function useProgram(id: number) {
     staleTime: 5 * 60 * 1000, // 5 minutes - data remains fresh for this duration
     gcTime: 10 * 60 * 1000, // 10 minutes - cache data after it's no longer in use
     refetchOnWindowFocus: false, // Prevent refetching when window regains focus
-    refetchOnMount: false, // Prevent refetching when component remounts
+    refetchOnMount: 'always', // Always refetch to ensure session data is current
     refetchOnReconnect: true, // Still refetch on network reconnect
     retry: 1, // Only retry failed requests once
   });
@@ -97,6 +97,8 @@ export function useCreateProgram() {
     mutationFn: createProgram,
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: programKeys.all });
+      // Force remove all cached program details so dashboard fetches the new one
+      queryClient.removeQueries({ queryKey: programKeys.details() });
       // Also set the new program in cache with its full structure
       queryClient.setQueryData(programKeys.detail(data.program.id), data);
     },
@@ -148,7 +150,10 @@ export function useActivateProgram() {
       }
     },
     onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: programKeys.list({ active_only: false }) });
+      // Remove all cached program details and invalidate lists
+      // This forces dashboard to fetch fresh data for the new active program
+      queryClient.removeQueries({ queryKey: programKeys.details() });
+      queryClient.invalidateQueries({ queryKey: programKeys.lists() });
     },
   });
 }

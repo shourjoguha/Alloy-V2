@@ -5,3 +5,6 @@ export { Label } from './label';
 export { Spinner, type SpinnerProps } from './spinner';
 export { Tabs, TabsList, TabsTrigger, TabsContent } from './tabs';
 export { ToastContainer } from './toast';
+export { Modal } from './modal';
+export { useModal } from './modal-utils';
+export type { ModalProps } from './modal';

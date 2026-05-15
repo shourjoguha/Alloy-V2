@@ -9,6 +9,8 @@ from app.config.settings import get_settings
 from app.db.database import init_db
 from app.middleware.audit_logging import AuditLoggingMiddleware, AuditContextMiddleware, SecurityEventMiddleware
 from app.services.audit_service import AuditService
+from app.core.error_handlers import domain_error_handler
+from app.core.exceptions import DomainError
 
 logging.basicConfig(
     level=logging.INFO,
@@ -92,6 +94,9 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    
+    # Register domain exception handler for consistent error responses
+    app.add_exception_handler(DomainError, domain_error_handler)
 
     # Audit logging middleware - add before security middleware
     # Add context middleware first (lowest level)
@@ -129,7 +134,7 @@ def create_app() -> FastAPI:
         return {
             "status": "healthy" if is_healthy else "unhealthy",
             "provider": settings.llm_provider,
-            "model": settings.openai_model,
+            "model": settings.ollama_model,
         }
 
     # Database replica health check

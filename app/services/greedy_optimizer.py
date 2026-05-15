@@ -222,14 +222,14 @@ class GreedyOptimizationService:
         # Apply relaxation to target volumes
         volume_reduction_pct = self._config.or_tools.volume_target_reduction_pct
         reduced_target_volumes = {
-            muscle: int(target_sets * (1 - volume_reduction_pct))
+            muscle: max(1, int(target_sets * (1 - volume_reduction_pct)))
             for muscle, target_sets in request.target_muscle_volumes.items()
         }
 
         # Emergency mode: further reduce volume targets
         if self._relaxation_config.emergency_mode:
             reduced_target_volumes = {
-                muscle: int(target * self._config.emergency_mode.volume_multiplier)
+                muscle: max(1, int(target * self._config.emergency_mode.volume_multiplier))
                 for muscle, target in reduced_target_volumes.items()
             }
 
@@ -278,8 +278,11 @@ class GreedyOptimizationService:
                     continue
 
                 # Check volume target (simplified)
+                # Movements whose primary_muscle isn't in the target dict get a
+                # default allowance of min_sets so they aren't auto-skipped.
                 primary_muscle = movement.primary_muscle
-                target_volume = reduced_target_volumes.get(primary_muscle, 0)
+                default_volume = self._config.or_tools.min_sets_per_movement
+                target_volume = reduced_target_volumes.get(primary_muscle, default_volume)
                 current_volume = volumes_achieved.get(primary_muscle, 0)
 
                 if current_volume >= target_volume:
@@ -299,6 +302,52 @@ class GreedyOptimizationService:
                             if current_duration + circuit_duration <= max_duration:
                                 selected_circuits.append(circuit)
                                 current_duration += circuit_duration
+
+        # === FILL REMAINING TIME ===
+        # After all volume targets are met, continue selecting movements
+        # to fill remaining session duration (prevents short sessions)
+        if current_duration < max_duration * 0.85:  # Only fill if >15% time remains
+            for movement_id, score_result in sorted_movements:
+                if current_duration >= max_duration * 0.95:
+                    break  # Close enough to target
+                if movement_id in [m.id for m in selected_movements]:
+                    continue
+                movement = self._get_movement_by_id(request, movement_id)
+                if not movement:
+                    continue
+                if not self._movement_allowed_by_relaxation(movement, request):
+                    continue
+                if request.available_equipment:
+                    if not any(eq in request.available_equipment for eq in movement.equipment_needed):
+                        continue
+
+                movement_duration = self._calculate_movement_duration(movement, request)
+                if current_duration + movement_duration > max_duration:
+                    continue
+
+                # Cap per-muscle selections to avoid overloading one group
+                primary_muscle = movement.primary_muscle
+                muscle_count = sum(1 for m in selected_movements if m.primary_muscle == primary_muscle)
+                # Scale max exercises per muscle by session duration
+                # 30-60 min → 3, 75-90 min → 4, 120+ min → 6
+                max_per_muscle = max(3, min(6, request.session_duration_minutes // 20))
+                if muscle_count >= max_per_muscle:
+                    continue
+
+                selected_movements.append(movement)
+                current_duration += movement_duration
+                volumes_achieved[primary_muscle] = volumes_achieved.get(primary_muscle, 0) + self._config.or_tools.min_sets_per_movement
+
+        # Log selection summary for debugging
+        compound_count = sum(1 for m in selected_movements if m.compound)
+        isolation_count = len(selected_movements) - compound_count
+        logger.info(
+            f"Greedy selection complete: {len(selected_movements)} movements "
+            f"({compound_count} compound, {isolation_count} isolation), "
+            f"duration={int(current_duration)}/{max_duration} min, "
+            f"volumes={dict(volumes_achieved)}, "
+            f"targets={dict(reduced_target_volumes)}"
+        )
 
         # Build scoring results dict
         scoring_results = {}
@@ -429,16 +478,18 @@ class GreedyOptimizationService:
         )
 
     def _calculate_movement_duration(self, movement, request: OptimizationRequestV2) -> int:
-        """Calculate estimated duration for a movement.
-
-        Args:
-            movement: Movement to calculate duration for.
-            request: Optimization request.
-
-        Returns:
-            Duration in minutes.
-        """
+        """Calculate estimated duration for a movement in minutes."""
         try:
+            # Derive role and reps from movement properties
+            if movement.compound:
+                role = "main"
+                reps = 6  # Compound lifts: lower reps
+                intent = "strength" if hasattr(request, 'user_goals') and "strength" in (request.user_goals or []) else "hypertrophy"
+            else:
+                role = "accessory"
+                reps = 12  # Isolation: higher reps
+                intent = "hypertrophy"
+
             avg_sets = (
                 self._config.or_tools.min_sets_per_movement
                 + self._config.or_tools.max_sets_per_movement
@@ -446,12 +497,14 @@ class GreedyOptimizationService:
 
             total_seconds = self._time_estimation_service.estimate_exercise_time(
                 sets=avg_sets,
-                reps=8,
-                role="main",
-                intent="hypertrophy",
+                reps=reps,
+                role=role,
+                intent=intent,
                 metric_type="reps"
             )
-            return total_seconds // 60
+            # Add transition time (45s) between exercises
+            total_seconds += 45
+            return max(1, total_seconds // 60)
         except Exception as e:
             logger.warning(f"TimeEstimationService failed, using fallback: {e}")
             avg_sets_per_movement = (
@@ -459,7 +512,7 @@ class GreedyOptimizationService:
                 + self._config.or_tools.max_sets_per_movement
             ) / 2
             mins_per_movement = int(avg_sets_per_movement * self._config.constants.seconds_per_set)
-            return mins_per_movement
+            return max(1, mins_per_movement)
 
     def _get_movement_by_id(
         self, request: OptimizationRequestV2, movement_id: int
@@ -497,18 +550,17 @@ class GreedyOptimizationService:
             if movement.pattern != request.required_pattern:
                 return False
 
-        # Step 4+: Allow isolation movements
-        if not movement.compound and not config.allow_isolation_movements:
-            return False
+        # Isolation movements are allowed in the candidate pool so they can
+        # be selected as accessories. The main/accessory split happens downstream
+        # in _convert_optimization_result_to_content (compound + is_complex_lift → main,
+        # everything else → accessory), so isolation movements never end up as main lifts.
+        # Scoring prefers compounds via compound_bonus for higher placement.
+        # (Removed hard-block: was preventing isolation selection until step 4,
+        #  starving later sessions of accessory candidates.)
 
-        # Step 5+: Allow generic movements (low tier)
-        if not config.allow_generic_movements:
-            if movement.tier in ["bronze", "generic"]:
-                return False
-
-        # Equipment constraint (always checked)
-        if request.available_equipment:
-            if not any(eq in request.available_equipment for eq in movement.equipment_needed):
-                return False
+        # TODO: Re-enable equipment constraint once user equipment preferences are implemented
+        # if request.available_equipment:
+        #     if not any(eq in request.available_equipment for eq in movement.equipment_needed):
+        #         return False
 
         return True

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import activity_distribution as activity_distribution_config
 from app.config.settings import get_settings
 from app.models import Movement, Session, Program, Microcycle, UserMovementRule, UserProfile, SessionExercise
+from app.models.movement import MovementEquipment
 from app.models.circuit import CircuitTemplate
 from app.models.enums import SessionType, MovementRuleType, SkillLevel, ExerciseRole, MuscleRole, GenerationStatus
 from app.services.optimization_types import (
@@ -94,7 +95,7 @@ class SessionGeneratorService:
         try:
             draft_result = await self._generate_draft_session(db, session, used_movements, goal_weights=goal_weights)
             if draft_result.status in ["OPTIMAL", "FEASIBLE"] and draft_result.selected_movements:
-                draft_content = self._convert_optimization_result_to_content(draft_result, session.session_type)
+                draft_content = self._convert_optimization_result_to_content(draft_result, session.session_type, program.max_session_duration or 60)
                 logger.info(f"Generated optimal draft for session {session.id}")
         except Exception as e:
             logger.error(
@@ -124,6 +125,7 @@ class SessionGeneratorService:
                 session.intent_tags or [],
                 microcycle.is_deload,
                 goal_weights,
+                program.max_session_duration or 60,
             )
         else:
             content = self._get_smart_fallback_session_content(
@@ -137,7 +139,26 @@ class SessionGeneratorService:
                 if finisher:
                     content["finisher"] = finisher
 
-        content = self._normalize_session_content(content, session.session_type, session.intent_tags or [], goal_weights)
+        content = self._normalize_session_content(content, session.session_type, session.intent_tags or [], goal_weights, program.max_session_duration or 60)
+
+        # Recalculate estimated duration from actual final content
+        # (normalize may have stripped accessories or added finishers)
+        max_dur = program.max_session_duration or 60
+        try:
+            intent = (session.intent_tags or ["hypertrophy"])[0]
+            breakdown = self._time_estimation_service.estimate_session_time(
+                warmup=content.get("warmup"),
+                main=content.get("main"),
+                accessory=content.get("accessory"),
+                finisher=content.get("finisher"),
+                cooldown=content.get("cooldown"),
+                intent=intent,
+            )
+            content["estimated_duration_minutes"] = breakdown.total_minutes
+        except Exception as e:
+            logger.warning(f"Duration recalculation failed, using max_session_duration: {e}")
+            content["estimated_duration_minutes"] = max_dur
+
         content["reasoning"] = self._generate_jerome_notes(
             session.session_type,
             session.intent_tags or [],
@@ -262,7 +283,9 @@ class SessionGeneratorService:
             # 140s max per microcycle (14 sessions × 10s each)
             session_type = context_data["session"]["session_type"]
             is_llm_session = session_type == SessionType.CUSTOM and "conditioning" in (context_data["session"].get("intent_tags") or [])
-            timeout_seconds = 10
+            # Scale timeout by session duration - longer sessions have more movements to score
+            max_dur = context_data.get("program", {}).get("max_session_duration", 60)
+            timeout_seconds = max(10, min(30, max_dur // 4))  # 10s for 40min, 15s for 60min, 30s for 120min
 
             try:
                 content = await asyncio.wait_for(
@@ -431,10 +454,12 @@ class SessionGeneratorService:
                     "intent_tags": context.get("session", {}).get("intent_tags"),
                     "day_number": context.get("session", {}).get("day_number"),
                     "equipment_available": context.get("equipment_available"),
+                    "program": context.get("program", {}),
                 },
             )
             if draft_result.status in ["OPTIMAL", "FEASIBLE"] and draft_result.selected_movements:
-                draft_content = self._convert_optimization_result_to_content(draft_result, session_type)
+                max_dur = context.get("program", {}).get("max_session_duration", 60)
+                draft_content = self._convert_optimization_result_to_content(draft_result, session_type, max_dur)
                 logger.info(f"Generated optimal draft for session {context['session']['id']}")
         except Exception as e:
             logger.error(
@@ -463,6 +488,7 @@ class SessionGeneratorService:
                 context["session"]["intent_tags"] or [],
                 context["microcycle"]["is_deload"],
                 goal_weights,
+                context.get("program", {}).get("max_session_duration", 60),
             )
         else:
             content = self._get_smart_fallback_session_content(
@@ -476,7 +502,26 @@ class SessionGeneratorService:
                 if finisher:
                     content["finisher"] = finisher
 
-        content = self._normalize_session_content(content, session_type, context["session"]["intent_tags"] or [], goal_weights)
+        content = self._normalize_session_content(content, session_type, context["session"]["intent_tags"] or [], goal_weights, context.get("program", {}).get("max_session_duration", 60))
+
+        # Recalculate estimated duration from actual final content
+        # (normalize may have stripped accessories or added finishers)
+        max_dur = context.get("program", {}).get("max_session_duration", 60)
+        try:
+            intent = (context["session"]["intent_tags"] or ["hypertrophy"])[0]
+            breakdown = self._time_estimation_service.estimate_session_time(
+                warmup=content.get("warmup"),
+                main=content.get("main"),
+                accessory=content.get("accessory"),
+                finisher=content.get("finisher"),
+                cooldown=content.get("cooldown"),
+                intent=intent,
+            )
+            content["estimated_duration_minutes"] = breakdown.total_minutes
+        except Exception as e:
+            logger.warning(f"Duration recalculation failed, using max_session_duration: {e}")
+            content["estimated_duration_minutes"] = max_dur
+
         content["reasoning"] = self._generate_jerome_notes(
             session_type,
             context["session"]["intent_tags"] or [],
@@ -1016,8 +1061,9 @@ class SessionGeneratorService:
         # Convert to SolverMovement DTOs with additional fields
         solver_movements = self._to_solver_movements(filtered_movements, all_movements)
         
-        # Get muscle targets for session
-        targets = self._get_muscle_targets_for_session(session_type)
+        # Get muscle targets for session (scaled by duration)
+        max_duration = (session_context or {}).get("program", {}).get("max_session_duration", 60)
+        targets = self._get_muscle_targets_for_session(session_type, max_duration)
         
         # Build excluded IDs list
         excluded_ids: list[int] = list(excluded_movement_ids or [])
@@ -1089,7 +1135,7 @@ class SessionGeneratorService:
             discipline_preferences=discipline_preferences,
             required_pattern=required_pattern,
             target_muscles=target_muscles,
-            available_equipment=set(session_context.get("equipment_available", [])),
+            available_equipment=set(session_context.get("equipment_available") or []),
             max_relaxation_steps=6,
         )
         
@@ -1295,6 +1341,7 @@ class SessionGeneratorService:
         intent_tags: list[str],
         is_deload: bool,
         goal_weights: dict[str, int],
+        max_session_duration: int = 60,
     ) -> dict[str, Any]:
         content = dict(draft_content)
 
@@ -1303,7 +1350,7 @@ class SessionGeneratorService:
 
         if not content.get("cooldown") or len(content.get("cooldown", [])) < 2:
             content["cooldown"] = self._get_pattern_based_cooldown(intent_tags or [])
-        return self._normalize_session_content(content, session_type, intent_tags, goal_weights)
+        return self._normalize_session_content(content, session_type, intent_tags, goal_weights, max_session_duration)
     
     def _normalize_session_content(
         self,
@@ -1311,6 +1358,7 @@ class SessionGeneratorService:
         session_type: SessionType,
         intent_tags: list[str],
         goal_weights: dict[str, int],
+        max_session_duration: int = 60,
     ) -> dict[str, Any]:
         normalized = self._validate_and_complete_session(dict(content), session_type)
         tags = set(intent_tags or [])
@@ -1325,6 +1373,28 @@ class SessionGeneratorService:
         has_accessory = bool(normalized.get("accessory")) and len(normalized.get("accessory", [])) > 0
         has_finisher = normalized.get("finisher") is not None
         
+        # For sessions >= 60 min, allow BOTH accessories and finisher.
+        # Priority order: main lifts first → finisher (if goals dictate) → accessories.
+        # The optimizer should already have selected enough compound mains to fill
+        # the bulk of the session; accessories are added after finisher to fill
+        # remaining time.
+        if max_session_duration >= 60:
+            # Add finisher first if goals call for it (finisher comes before accessories)
+            if not has_finisher and self._prefer_finisher(goal_weights, tags):
+                finisher = self._build_goal_finisher(goal_weights)
+                if not finisher:
+                    if goal_weights.get("endurance", 0) >= goal_weights.get("fat_loss", 0):
+                        finisher = dict(activity_distribution_config.goal_finisher_presets.get("endurance", {}))
+                    else:
+                        finisher = dict(activity_distribution_config.goal_finisher_presets.get("fat_loss", {}))
+                if finisher:
+                    normalized["finisher"] = finisher
+            # Then ensure we have accessories to fill remaining time
+            if not has_accessory:
+                normalized["accessory"] = self._get_default_accessories(session_type, max_session_duration)
+            return normalized
+        
+        # For short sessions (< 60 min), keep mutually exclusive behavior
         if has_accessory and has_finisher:
             if self._prefer_finisher(goal_weights, tags):
                 normalized["accessory"] = None
@@ -1357,7 +1427,7 @@ class SessionGeneratorService:
             normalized["accessory"] = None
             return normalized
         
-        normalized["accessory"] = self._get_default_accessories(session_type)
+        normalized["accessory"] = self._get_default_accessories(session_type, max_session_duration)
         normalized["finisher"] = None
         return normalized
     
@@ -2031,12 +2101,13 @@ class SessionGeneratorService:
             return []
         return finisher.get("exercises", [])
     
-    def _get_default_accessories(self, session_type: SessionType) -> list[dict[str, Any]]:
+    def _get_default_accessories(self, session_type: SessionType, max_session_duration: int = 60) -> list[dict[str, Any]]:
         """
-        Get default accessory exercises based on session type.
+        Get default accessory exercises based on session type, scaled by duration.
         
         Args:
             session_type: Type of session
+            max_session_duration: Maximum session duration in minutes
             
         Returns:
             List of accessory exercises
@@ -2094,7 +2165,23 @@ class SessionGeneratorService:
         }
         
         # Return session-specific defaults or generic upper body accessories
-        return defaults.get(session_type, defaults[SessionType.UPPER])
+        accessories = defaults.get(session_type, defaults[SessionType.UPPER])
+        # Scale count based on duration
+        if max_session_duration <= 30:
+            return accessories[:1]  # Just 1 accessory for short sessions
+        elif max_session_duration <= 45:
+            return accessories[:2]
+        elif max_session_duration <= 75:
+            return accessories  # Full list
+        else:
+            # For longer sessions, duplicate some accessories with higher sets
+            extended = list(accessories)
+            for acc in accessories[:2]:
+                extra = dict(acc)
+                extra["sets"] = min(acc.get("sets", 3) + 1, 5)
+                extra["notes"] = "Extended volume"
+                extended.append(extra)
+            return extended
     
     def _get_recovery_session_content(self) -> dict[str, Any]:
         """Return content for a rest/recovery day."""
@@ -2307,8 +2394,13 @@ class SessionGeneratorService:
         return fallbacks.get(session_type, default)
 
     async def _load_all_movements(self, db: AsyncSession) -> list[Movement]:
-        """Load all movements from the database."""
-        result = await db.execute(select(Movement))
+        """Load all movements from the database with relationships needed for offline use."""
+        result = await db.execute(
+            select(Movement).options(
+                selectinload(Movement.disciplines),
+                selectinload(Movement.equipment).selectinload(MovementEquipment.equipment),
+            )
+        )
         return list(result.scalars().all())
     
     async def _load_all_circuits(self, db: AsyncSession) -> list[SolverCircuit]:
@@ -2340,47 +2432,27 @@ class SessionGeneratorService:
                 return sorted_muscles[0][0]  # muscle with highest volume
         return "full_body"  # fallback
 
-    def _get_muscle_targets_for_session(self, session_type: SessionType) -> dict[str, int]:
-        """Define muscle volume targets based on session type."""
-        # Uses exact Enum string values from PrimaryMuscle
+    def _get_muscle_targets_for_session(self, session_type: SessionType, max_session_duration: int = 60) -> dict[str, int]:
+        """Define muscle volume targets based on session type, scaled by session duration."""
+        # Base targets assume ~60 minutes (125% of original to ensure fuller sessions;
+        # session duration budget is the hard cap and supersedes volume targets)
         if session_type == SessionType.UPPER:
-            return {
-                "chest": 1, 
-                "lats": 1, 
-                "side_delts": 1, 
-                "biceps": 1, 
-                "triceps": 1
-            }
+            base = {"chest": 5, "lats": 5, "side_delts": 2, "biceps": 2, "triceps": 2}
         elif session_type == SessionType.LOWER:
-            return {
-                "quadriceps": 1, 
-                "hamstrings": 1, 
-                "glutes": 1, 
-                "calves": 1
-            }
+            base = {"quadriceps": 5, "hamstrings": 5, "glutes": 2, "calves": 2}
         elif session_type == SessionType.PUSH:
-            return {
-                "chest": 1, 
-                "front_delts": 1, 
-                "triceps": 1, 
-                "quadriceps": 1
-            }
+            base = {"chest": 5, "front_delts": 2, "triceps": 2, "quadriceps": 2}
         elif session_type == SessionType.PULL:
-            return {
-                "lats": 1, 
-                "biceps": 1, 
-                "hamstrings": 1, 
-                "rear_delts": 1
-            }
+            base = {"lats": 5, "biceps": 2, "hamstrings": 2, "rear_delts": 2}
         elif session_type == SessionType.FULL_BODY:
-            return {
-                "quadriceps": 1, 
-                "hamstrings": 1, 
-                "chest": 1, 
-                "lats": 1, 
-                "side_delts": 1
-            }
-        return {}
+            base = {"quadriceps": 5, "hamstrings": 2, "chest": 5, "lats": 2, "side_delts": 2}
+        else:
+            base = {}
+
+        # Scale based on session duration
+        # 30 min -> 0.6x, 45 -> 0.8x, 60 -> 1.0x, 75 -> 1.3x, 90 -> 1.6x, 120 -> 2.0x
+        duration_multiplier = max(0.5, min(2.5, max_session_duration / 60.0))
+        return {muscle: max(1, round(target * duration_multiplier)) for muscle, target in base.items()}
         
     def _filter_movements_for_session_type(self, movements: list[Movement], session_type: SessionType) -> list[Movement]:
         """Filter movements that are appropriate for the session type."""
@@ -2485,8 +2557,8 @@ class SessionGeneratorService:
         solver_movements = self._to_solver_movements(filtered_movements, all_movements)
         solver_circuits = filtered_circuits  # Already in SolverCircuit format
         
-        # Determine targets based on session type
-        targets = self._get_muscle_targets_for_session(session.session_type)
+        # Determine targets based on session type (scaled by duration)
+        targets = self._get_muscle_targets_for_session(session.session_type, max_session_duration)
         
         # Map used_movements (names) to excluded_movement_ids for Variety
         excluded_ids = []
@@ -2544,16 +2616,29 @@ class SessionGeneratorService:
             req
         )
 
-    def _convert_optimization_result_to_content(self, result: Any, session_type: SessionType) -> dict[str, Any]:
+    def _convert_optimization_result_to_content(self, result: Any, session_type: SessionType, max_session_duration: int = 60) -> dict[str, Any]:
         """Convert OptimizationResultV2 to session content dict.
         
         Args:
             result: Optimization result from DiversityOptimizationService
             session_type: Type of session being generated
+            max_session_duration: Maximum session duration in minutes
             
         Returns:
             Session content dictionary with warmup, main, accessory, finisher, cooldown sections
         """
+        # Scale sets based on session duration
+        if max_session_duration <= 30:
+            main_sets, acc_sets = 3, 2
+        elif max_session_duration <= 45:
+            main_sets, acc_sets = 3, 3
+        elif max_session_duration <= 60:
+            main_sets, acc_sets = 4, 3
+        elif max_session_duration <= 90:
+            main_sets, acc_sets = 4, 4
+        else:
+            main_sets, acc_sets = 5, 4
+
         main_exercises = []
         accessory_exercises = []
         
@@ -2562,11 +2647,11 @@ class SessionGeneratorService:
         # Isolation / Non-Complex -> Accessory
 
         for m in result.selected_movements:
-            is_main = m.compound and m.is_complex_lift
+            is_main = m.compound
             
             exercise = {
                 "movement": m.name,
-                "sets": 3,
+                "sets": main_sets if is_main else acc_sets,
                 "rep_range_min": 8 if is_main else 10,
                 "rep_range_max": 10 if is_main else 15,
                 "target_rpe": 8 if is_main else 7,
@@ -2579,6 +2664,11 @@ class SessionGeneratorService:
             else:
                 accessory_exercises.append(exercise)
                 
+        logger.info(
+            f"[_convert_optimization_result] {len(result.selected_movements)} optimizer movements -> "
+            f"{len(main_exercises)} main (compound), {len(accessory_exercises)} accessory (isolation)"
+        )
+
         # If no main, move biggest accessory to main
         if not main_exercises and accessory_exercises:
             main_exercises.append(accessory_exercises.pop(0))

@@ -82,7 +82,9 @@ from app.models.program import Program, Microcycle, Session
 @pytest_asyncio.fixture
 async def optimization_service():
     """Create a GreedyOptimizationService instance for testing."""
-    return GreedyOptimizationService()
+    from app.services.time_estimation import TimeEstimationService
+    time_estimation_service = TimeEstimationService()
+    return GreedyOptimizationService(time_estimation_service=time_estimation_service)
 
 
 @pytest_asyncio.fixture

@@ -3,6 +3,7 @@ import { Card } from '@/components/ui/card';
 import { ChevronDown, ChevronUp, Clock, Flame, Coffee, Dumbbell, AlertTriangle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { Session, ExerciseBlock, CircuitExercise, CircuitBlock } from '@/types';
+import { SessionType } from '@/types';
 import { SESSION_TYPE_CONFIG } from '@/config/session-display';
 
 export interface SessionCardProps {
@@ -182,7 +183,7 @@ export function SessionCard({ session, defaultExpanded = false }: SessionCardPro
   
   const config = SESSION_TYPE_CONFIG[session.session_type as keyof typeof SESSION_TYPE_CONFIG] || SESSION_TYPE_CONFIG.custom;
   const hasContent = session.main && session.main.length > 0;
-  const isRestDay = session.session_type === 'recovery';
+  const isRestDay = session.session_type === SessionType.RECOVERY;
   const isGenerating = !isRestDay && !hasContent;
   const hasCoachNotes = session.coach_notes && session.coach_notes.length > 0;
   
